@@ -61,6 +61,7 @@ from torch import Tensor
 from scipy.spatial.transform import Rotation as R
 
 from src.model.model.anysplat import AnySplat
+from src.utils.pretrained import resolve_pretrained_source
 
 
 # pytorch3d/pytorch3d/transforms/rotation_conversions.py at main · facebookresearch/pytorch3d
@@ -458,7 +459,12 @@ class Runner:
         self.writer = SummaryWriter(log_dir=f"{cfg.result_dir}/tb")
         
         # first get the initial 3DGS and camera poses
-        model = AnySplat.from_pretrained("lhjiang/anysplat")
+        model_source = resolve_pretrained_source(
+            "lhjiang/anysplat",
+            env_var="ANYSPLAT_MODEL_PATH",
+            default_local_dir="/data/intern02/hf_models/anysplat",
+        )
+        model = AnySplat.from_pretrained(model_source)
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model.to(device)
         model.eval()

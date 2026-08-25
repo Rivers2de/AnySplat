@@ -17,6 +17,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.evaluation.metrics import compute_lpips, compute_psnr, compute_ssim
 from misc.image_io import save_image, save_interpolated_video
 from src.utils.image import process_image
+from src.utils.pretrained import resolve_pretrained_source
 
 from src.model.model.anysplat import AnySplat
 from src.model.encoder.vggt.utils.pose_enc import pose_encoding_to_extri_intri
@@ -36,7 +37,12 @@ def compute_metrics(pred_image, image):
     return psnr, ssim, lpips
 
 def evaluate(args: argparse.Namespace):
-    model = AnySplat.from_pretrained("lhjiang/anysplat")
+    model_source = resolve_pretrained_source(
+        "lhjiang/anysplat",
+        env_var="ANYSPLAT_MODEL_PATH",
+        default_local_dir="/data/intern02/hf_models/anysplat",
+    )
+    model = AnySplat.from_pretrained(model_source)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
     model.eval()

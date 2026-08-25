@@ -26,6 +26,7 @@ from src.model.encoder.vggt.utils.geometry import (
 )
 from src.model.encoder.vggt.utils.pose_enc import pose_encoding_to_extri_intri
 from src.utils.geometry import get_rel_pos  # used for model hub
+from src.utils.pretrained import resolve_pretrained_source
 from torch import nn, Tensor
 from torch_scatter import scatter_add, scatter_max
 
@@ -48,6 +49,7 @@ from src.model.encoder.heads.head_modules import TransformerBlockSelfAttn
 from src.model.encoder.vggt.heads.dpt_head import DPTHead
 from src.model.encoder.vggt.layers.mlp import Mlp
 from src.model.encoder.vggt.models.vggt import VGGT
+from src.model.encoder.vggt.models.aggregator import Aggregator
 
 inf = float("inf")
 
@@ -96,6 +98,13 @@ class EncoderAnySplatCfg:
     gs_prune: bool = False
     opacity_threshold: float = 0.001
     gs_keep_ratio: float = 1.0
+    prehead_topk: bool = False
+    prehead_topk_ratio: float = 1.0
+    gaussian_output_stride: int = 1
+    scale_gaussians_for_output_stride: bool = True
+    verbose_gaussians: bool = False
+    load_vggt_pretrained: bool = True
+    gaussian_head_width: int | None = None
     pred_head_type: Literal["depth", "point"] = "point"
     freeze_backbone: bool = False
     freeze_module: Literal[
@@ -114,6 +123,12 @@ class EncoderAnySplatCfg:
     conf_threshold: float = 0.1
     intermediate_layer_idx: Optional[List[int]] = None
     voxelize: bool = False
+    aggregator_backbone: Literal["vggt", "convnext"] = "vggt"
+    convnext_variant: Literal["tiny", "small", "base", "large"] = "tiny"
+    convnext_embed_dim: int = 384
+    convnext_depth: int = 6
+    convnext_num_heads: int = 6
+    convnext_pretrained: bool = False
 
 
 def rearrange_head(feat, patch_size, H, W):
@@ -130,9 +145,39 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
 
     def __init__(self, cfg: EncoderAnySplatCfg) -> None:
         super().__init__(cfg)
-        model_full = VGGT.from_pretrained("facebook/VGGT-1B")
-        # model_full = VGGT()
-        self.aggregator = model_full.aggregator.to(torch.bfloat16)
+        vggt_source = resolve_pretrained_source(
+            "facebook/VGGT-1B",
+            env_var="ANYSPLAT_VGGT_PATH",
+            default_local_dir="/data/intern02/hf_models/VGGT-1B",
+        )
+        # Full AnySplat checkpoints already contain the VGGT weights. Lightweight
+        # architecture pilots can skip loading the same multi-GB weights twice.
+        model_full = (
+            VGGT.from_pretrained(vggt_source)
+            if cfg.load_vggt_pretrained
+            else VGGT()
+        )
+        if cfg.aggregator_backbone == "convnext":
+            if cfg.convnext_embed_dim % cfg.convnext_num_heads:
+                raise ValueError(
+                    "convnext_embed_dim must be divisible by convnext_num_heads"
+                )
+            self.aggregator = Aggregator(
+                img_size=448,
+                patch_size=14,
+                embed_dim=cfg.convnext_embed_dim,
+                depth=cfg.convnext_depth,
+                num_heads=cfg.convnext_num_heads,
+                patch_embed=f"convnext_{cfg.convnext_variant}",
+                output_dim=2048,
+                convnext_pretrained=cfg.convnext_pretrained,
+            ).to(torch.bfloat16)
+            cfg.intermediate_layer_idx = [
+                round(index * (cfg.convnext_depth - 1) / 23)
+                for index in (4, 11, 17, 23)
+            ]
+        else:
+            self.aggregator = model_full.aggregator.to(torch.bfloat16)
         self.freeze_backbone = cfg.freeze_backbone
         self.distill = cfg.distill
         self.pred_pose = cfg.pred_pose
@@ -211,6 +256,7 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
             activation="norm_exp",
             conf_activation="expp1",
             features=head_params.feature_dim,
+            head_features_2=cfg.gaussian_head_width,
         )
 
     def map_pdf_to_opacity(
@@ -325,6 +371,90 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
 
         return voxel_pts, voxel_feats
 
+    def voxelization_with_sparse_fusion(
+        self,
+        img_feat: Tensor,
+        pts3d: Tensor,
+        voxel_size: float,
+        conf: Tensor,
+        prediction_conf: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Fuse Top-K point features without materializing dense image grids."""
+        voxel_indices = (pts3d / voxel_size).round().int()
+        _, inverse_indices = torch.unique(
+            voxel_indices,
+            dim=0,
+            return_inverse=True,
+        )
+
+        conf_voxel_max, _ = scatter_max(conf, inverse_indices, dim=0)
+        conf_exp = torch.exp(conf - conf_voxel_max[inverse_indices])
+        voxel_weight_sum = scatter_add(conf_exp, inverse_indices, dim=0)
+        weights = (
+            conf_exp / (voxel_weight_sum[inverse_indices] + 1e-6)
+        ).unsqueeze(-1)
+
+        voxel_pts = scatter_add(pts3d * weights, inverse_indices, dim=0)
+        voxel_feats = scatter_add(img_feat * weights, inverse_indices, dim=0)
+        voxel_prediction_conf = scatter_add(
+            prediction_conf * weights.squeeze(-1),
+            inverse_indices,
+            dim=0,
+        )
+        return voxel_pts, voxel_feats, voxel_prediction_conf
+
+    def pool_points_for_gaussian_stride(
+        self,
+        pts3d: Tensor,
+        prediction_conf: Tensor,
+        stride: int,
+    ) -> tuple[Tensor, Tensor]:
+        """Pool dense 3D points into a regular confidence-weighted grid."""
+        if stride == 1:
+            return pts3d, prediction_conf
+
+        b, v, h, w, channels = pts3d.shape
+        if channels != 3 or h % stride or w % stride:
+            raise ValueError(
+                "Gaussian output stride must divide the point map, got "
+                f"stride={stride}, shape={tuple(pts3d.shape)}"
+            )
+
+        points = rearrange(pts3d, "b v h w c -> (b v) c h w")
+        confidence = rearrange(
+            prediction_conf,
+            "b v h w -> (b v) 1 h w",
+        ).clamp_min(1e-6)
+        weighted_points = F.avg_pool2d(
+            points * confidence,
+            kernel_size=stride,
+            stride=stride,
+        )
+        pooled_weight = F.avg_pool2d(
+            confidence,
+            kernel_size=stride,
+            stride=stride,
+        )
+        pooled_points = weighted_points / pooled_weight.clamp_min(1e-6)
+        pooled_confidence = F.max_pool2d(
+            confidence,
+            kernel_size=stride,
+            stride=stride,
+        )
+        pooled_points = rearrange(
+            pooled_points,
+            "(b v) c h w -> b v h w c",
+            b=b,
+            v=v,
+        )
+        pooled_confidence = rearrange(
+            pooled_confidence,
+            "(b v) 1 h w -> b v h w",
+            b=b,
+            v=v,
+        )
+        return pooled_points, pooled_confidence
+
     def forward(
         self,
         image: torch.Tensor,
@@ -420,6 +550,7 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
                     images=image,
                     patch_start_idx=patch_start_idx,
                 )
+                prediction_conf = pts_conf
             elif self.cfg.pred_head_type == "depth":
                 depth_map, depth_conf = self.depth_head(
                     aggregated_tokens_list,
@@ -429,25 +560,85 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
                 pts_all = batchify_unproject_depth_map_to_point_map(
                     depth_map, extrinsic, intrinsic
                 )
+                prediction_conf = depth_conf
             else:
                 raise ValueError(f"Invalid pred_head_type: {self.cfg.pred_head_type}")
 
-            if self.cfg.render_conf:
-                conf_valid = torch.quantile(
-                    depth_conf.flatten(0, 1), self.cfg.conf_threshold
-                )
-                conf_valid_mask = depth_conf > conf_valid
-            else:
-                conf_valid_mask = torch.ones_like(depth_conf, dtype=torch.bool)
+        use_prehead_topk = self.cfg.prehead_topk and self.cfg.prehead_topk_ratio < 1.0
+        if not 0.0 < self.cfg.prehead_topk_ratio <= 1.0:
+            raise ValueError(
+                "prehead_topk_ratio must be in (0, 1], got "
+                f"{self.cfg.prehead_topk_ratio}"
+            )
+        output_stride = int(self.cfg.gaussian_output_stride)
+        if output_stride < 1 or h % output_stride or w % output_stride:
+            raise ValueError(
+                "gaussian_output_stride must divide the input size, got "
+                f"stride={output_stride}, size={h}x{w}"
+            )
+        if use_prehead_topk and output_stride != 1:
+            raise ValueError(
+                "prehead_topk and gaussian_output_stride cannot be enabled together"
+            )
 
-        # dpt style gs_head input format
-        out = self.gaussian_param_head(
-            aggregated_tokens_list,
-            pts_all.flatten(0, 1).permute(0, 3, 1, 2),
-            image,
-            patch_start_idx=patch_start_idx,
-            image_size=(h, w),
+        gaussian_pts, gaussian_prediction_conf = (
+            self.pool_points_for_gaussian_stride(
+                pts_all,
+                prediction_conf,
+                output_stride,
+            )
         )
+        gaussian_h, gaussian_w = gaussian_pts.shape[2:4]
+        if self.cfg.render_conf:
+            conf_valid = torch.quantile(
+                gaussian_prediction_conf.flatten(0, 1),
+                self.cfg.conf_threshold,
+            )
+            conf_valid_mask = gaussian_prediction_conf > conf_valid
+        else:
+            conf_valid_mask = torch.ones_like(
+                gaussian_prediction_conf,
+                dtype=torch.bool,
+            )
+
+        if use_prehead_topk:
+            candidates_per_batch = v * h * w
+            num_keep = max(
+                1,
+                int(candidates_per_batch * self.cfg.prehead_topk_ratio),
+            )
+            topk_indices = prediction_conf.flatten(1).topk(
+                num_keep,
+                dim=1,
+                largest=True,
+                sorted=False,
+            ).indices
+            out = self.gaussian_param_head.forward_topk(
+                aggregated_tokens_list,
+                pts_all.flatten(0, 1).permute(0, 3, 1, 2),
+                image,
+                topk_indices=topk_indices,
+                patch_start_idx=patch_start_idx,
+                image_size=(h, w),
+            )
+            flat_pts = pts_all.reshape(b, candidates_per_batch, 3)
+            selected_pts = flat_pts.gather(
+                1,
+                topk_indices.unsqueeze(-1).expand(-1, -1, 3),
+            )
+            selected_prediction_conf = prediction_conf.reshape(
+                b, candidates_per_batch
+            ).gather(1, topk_indices)
+        else:
+            # DPT-style dense Gaussian parameter head.
+            out = self.gaussian_param_head(
+                aggregated_tokens_list,
+                gaussian_pts.flatten(0, 1).permute(0, 3, 1, 2),
+                image,
+                patch_start_idx=patch_start_idx,
+                image_size=(h, w),
+                output_stride=output_stride,
+            )
 
         del aggregated_tokens_list, patch_start_idx
         torch.cuda.empty_cache()
@@ -455,14 +646,39 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
         pts_flat = pts_all.flatten(2, 3)
         scene_scale = pts_flat.norm(dim=-1).mean().clip(min=1e-8)
 
-        anchor_feats, conf = out[:, :, : self.raw_gs_dim], out[:, :, self.raw_gs_dim]
+        if use_prehead_topk:
+            anchor_feats = out[..., : self.raw_gs_dim]
+            conf = out[..., self.raw_gs_dim]
+        else:
+            anchor_feats = out[:, :, : self.raw_gs_dim]
+            conf = out[:, :, self.raw_gs_dim]
 
         neural_feats_list, neural_pts_list = [], []
-        if self.cfg.voxelize:
+        neural_prediction_conf_list = []
+        if use_prehead_topk and self.cfg.voxelize:
+            for b_i in range(b):
+                neural_pts, neural_feats, neural_prediction_conf = (
+                    self.voxelization_with_sparse_fusion(
+                        anchor_feats[b_i],
+                        selected_pts[b_i],
+                        self.voxel_size,
+                        conf=conf[b_i],
+                        prediction_conf=selected_prediction_conf[b_i],
+                    )
+                )
+                neural_feats_list.append(neural_feats)
+                neural_pts_list.append(neural_pts)
+                neural_prediction_conf_list.append(neural_prediction_conf)
+        elif use_prehead_topk:
+            for b_i in range(b):
+                neural_feats_list.append(anchor_feats[b_i])
+                neural_pts_list.append(selected_pts[b_i])
+                neural_prediction_conf_list.append(selected_prediction_conf[b_i])
+        elif self.cfg.voxelize:
             for b_i in range(b):
                 neural_pts, neural_feats = self.voxelizaton_with_fusion(
                     anchor_feats[b_i],
-                    pts_all[b_i].permute(0, 3, 1, 2).contiguous(),
+                    gaussian_pts[b_i].permute(0, 3, 1, 2).contiguous(),
                     self.voxel_size,
                     conf=conf[b_i],
                 )
@@ -473,7 +689,7 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
                 neural_feats_list.append(
                     anchor_feats[b_i].permute(0, 2, 3, 1)[conf_valid_mask[b_i]]
                 )
-                neural_pts_list.append(pts_all[b_i][conf_valid_mask[b_i]])
+                neural_pts_list.append(gaussian_pts[b_i][conf_valid_mask[b_i]])
 
         max_voxels = max(f.shape[0] for f in neural_feats_list)
         neural_feats = self.pad_tensor_list(
@@ -483,6 +699,12 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
         neural_pts = self.pad_tensor_list(
             neural_pts_list, (max_voxels,), -1e4
         )  # -1 == invalid voxel
+        if use_prehead_topk:
+            neural_prediction_conf = self.pad_tensor_list(
+                neural_prediction_conf_list,
+                (max_voxels,),
+                value=-1e4,
+            )
 
         depths = neural_pts[..., -1].unsqueeze(-1)
         densities = neural_feats[..., 0].sigmoid()
@@ -492,12 +714,16 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
 
         opacity = self.map_pdf_to_opacity(densities, global_step).squeeze(-1)
         if self.cfg.opacity_conf:
-            shift = torch.quantile(depth_conf, self.cfg.conf_threshold)
-            opacity = opacity * torch.sigmoid(depth_conf - shift)[
-                conf_valid_mask
-            ].unsqueeze(
-                0
-            )  # little bit hacky
+            shift = torch.quantile(
+                gaussian_prediction_conf,
+                self.cfg.conf_threshold,
+            )
+            if use_prehead_topk:
+                opacity = opacity * torch.sigmoid(neural_prediction_conf - shift)
+            else:
+                opacity = opacity * torch.sigmoid(
+                    gaussian_prediction_conf - shift
+                )[conf_valid_mask].unsqueeze(0)  # little bit hacky
 
         # GS Prune, but only works when bs = 1
         # if want to support bs > 1, need to random prune gaussians based on the rank of opacity like LongLRM
@@ -535,6 +761,16 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
             opacity,
             neural_feats[..., 1:].squeeze(2),
         )
+        if output_stride > 1 and self.cfg.scale_gaussians_for_output_stride:
+            scale_multiplier = float(output_stride)
+            gaussians = Gaussians(
+                means=gaussians.means,
+                covariances=gaussians.covariances * scale_multiplier**2,
+                harmonics=gaussians.harmonics,
+                opacities=gaussians.opacities,
+                scales=gaussians.scales * scale_multiplier,
+                rotations=gaussians.rotations,
+            )
 
         if visualization_dump is not None:
             visualization_dump["depth"] = rearrange(
@@ -546,18 +782,30 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
 
         infos = {}
         infos["scene_scale"] = scene_scale
-        infos["voxelize_ratio"] = densities.shape[1] / (h * w * v)
-
-        print(
-            f"scene scale: {scene_scale:.3f}, pixel-wise num: {h*w*v}, after voxelize: {neural_pts.shape[1]}, voxelize ratio: {infos['voxelize_ratio']:.3f}"
+        gaussian_candidate_count = (
+            selected_pts.shape[1]
+            if use_prehead_topk
+            else gaussian_h * gaussian_w * v
         )
-        print(
-            f"Gaussians attributes: \n"
-            f"opacities: mean: {gaussians.opacities.mean()}, min: {gaussians.opacities.min()}, max: {gaussians.opacities.max()} \n"
-            f"scales: mean: {gaussians.scales.mean()}, min: {gaussians.scales.min()}, max: {gaussians.scales.max()}"
+        infos["voxelize_ratio"] = densities.shape[1] / gaussian_candidate_count
+        infos["gaussian_candidate_ratio"] = gaussian_candidate_count / (h * w * v)
+        infos["gaussian_output_stride"] = output_stride
+        infos["prehead_topk_ratio"] = (
+            self.cfg.prehead_topk_ratio if use_prehead_topk else 1.0
         )
 
-        print("B:", b, "V:", v, "H:", h, "W:", w)
+        if self.cfg.verbose_gaussians:
+            print(
+                f"scene scale: {scene_scale:.3f}, Gaussian candidates: "
+                f"{gaussian_candidate_count}, after voxelize: {neural_pts.shape[1]}, "
+                f"voxelize ratio: {infos['voxelize_ratio']:.3f}"
+            )
+            print(
+                f"Gaussians attributes: \n"
+                f"opacities: mean: {gaussians.opacities.mean()}, min: {gaussians.opacities.min()}, max: {gaussians.opacities.max()} \n"
+                f"scales: mean: {gaussians.scales.mean()}, min: {gaussians.scales.min()}, max: {gaussians.scales.max()}"
+            )
+            print("B:", b, "V:", v, "H:", h, "W:", w)
         extrinsic_padding = (
             torch.tensor([0, 0, 0, 1], device=device, dtype=extrinsic.dtype)
             .view(1, 1, 1, 4)

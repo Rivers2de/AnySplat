@@ -17,6 +17,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.model.model.anysplat import AnySplat
 from src.model.encoder.vggt.utils.pose_enc import pose_encoding_to_extri_intri
 from src.model.encoder.vggt.utils.load_fn import load_and_preprocess_images
+from src.utils.pretrained import resolve_pretrained_source
 from src.utils.pose import align_to_first_camera, calculate_auc_np, convert_pt3d_RT_to_opencv, se3_to_relative_pose_error
 from src.misc.cam_utils import camera_normalization, pose_auc, rotation_6d_to_matrix, update_pose, get_pnp_pose
 
@@ -198,7 +199,12 @@ def process_sequence(model, seq_name, seq_data, category, co3d_dir, min_num_imag
         return rel_rangle_deg.cpu().numpy(), rel_tangle_deg.cpu().numpy()
 
 def evaluate(args: argparse.Namespace):
-    model = AnySplat.from_pretrained("lhjiang/anysplat")
+    model_source = resolve_pretrained_source(
+        "lhjiang/anysplat",
+        env_var="ANYSPLAT_MODEL_PATH",
+        default_local_dir="/data/intern02/hf_models/anysplat",
+    )
+    model = AnySplat.from_pretrained(model_source)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
     model.eval()

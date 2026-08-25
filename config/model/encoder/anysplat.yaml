@@ -2,6 +2,12 @@ defaults:
   - backbone: croco
 
 name: anysplat
+aggregator_backbone: vggt
+convnext_variant: tiny
+convnext_embed_dim: 384
+convnext_depth: 6
+convnext_num_heads: 6
+convnext_pretrained: false
 
 opacity_mapping:
   initial: 0.0
@@ -13,6 +19,15 @@ num_surfaces: 1
 predict_opacity: false
 
 gaussians_per_pixel: 1
+
+# Confidence Top-K before the final Gaussian parameter projection.
+prehead_topk: false
+prehead_topk_ratio: 1.0
+gaussian_output_stride: 1
+scale_gaussians_for_output_stride: true
+verbose_gaussians: false
+load_vggt_pretrained: true
+gaussian_head_width: null
 
 gaussian_adapter:
   gaussian_scale_min: 0.5

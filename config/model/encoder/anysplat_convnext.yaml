@@ -1,0 +1,14 @@
+defaults:
+  - anysplat
+  - _self_
+
+# ConvNeXt produces the image tokens. Existing camera, geometry, and Gaussian
+# heads keep their original 2048-channel interface and are initialized below.
+aggregator_backbone: convnext
+convnext_variant: tiny
+convnext_embed_dim: 384
+convnext_depth: 6
+convnext_num_heads: 6
+convnext_pretrained: false
+pretrained_weights: /home/intern02/model_cache/anysplat
+load_vggt_pretrained: false

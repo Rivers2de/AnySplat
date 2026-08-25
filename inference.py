@@ -8,11 +8,17 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.misc.image_io import save_interpolated_video
 from src.model.ply_export import export_ply
 from src.model.model.anysplat import AnySplat
+from src.utils.pretrained import resolve_pretrained_source
 from src.utils.image import process_image
 
 def main():
-    # Load the model from Hugging Face
-    model = AnySplat.from_pretrained("lhjiang/anysplat")
+    # Prefer a persistent local snapshot when one is available.
+    model_source = resolve_pretrained_source(
+        "lhjiang/anysplat",
+        env_var="ANYSPLAT_MODEL_PATH",
+        default_local_dir="/data/intern02/hf_models/anysplat",
+    )
+    model = AnySplat.from_pretrained(model_source)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = model.to(device)
     model.eval()

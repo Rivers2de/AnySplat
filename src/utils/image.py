@@ -160,11 +160,13 @@ def load_images(folder_or_list, size, square_ok=False, verbose=True, rotate_cloc
         print(f" (Found {len(imgs)} images)")
     return imgs
 
-def process_image(img_path):
+def process_image(img_path, rotate_clockwise_90=False):
     img = Image.open(img_path)
     if img.mode == 'RGBA':
         # Convert RGBA to RGB by removing alpha channel
         img = img.convert('RGB')
+    if rotate_clockwise_90:
+        img = img.rotate(-90, expand=True)
     # Resize to maintain aspect ratio and then center crop to 448x448
     width, height = img.size
     if width > height:

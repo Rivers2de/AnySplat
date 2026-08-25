@@ -14,6 +14,7 @@ from src.model.encoder.vggt.layers import PatchEmbed
 from src.model.encoder.vggt.layers.block import Block
 from src.model.encoder.vggt.layers.rope import RotaryPositionEmbedding2D, PositionGetter
 from src.model.encoder.vggt.layers.vision_transformer import vit_small, vit_base, vit_large, vit_giant2
+from src.model.encoder.vggt.models.convnext_patch_embed import ConvNeXtPatchEmbed
 
 logger = logging.getLogger(__name__)
 
@@ -66,10 +67,25 @@ class Aggregator(nn.Module):
         qk_norm=True,
         rope_freq=100,
         init_values=0.01,
+        output_dim=None,
+        convnext_pretrained=False,
     ):
         super().__init__()
         self.use_checkpoint = True
-        self.__build_patch_embed__(patch_embed, img_size, patch_size, num_register_tokens, embed_dim=embed_dim)
+        self.__build_patch_embed__(
+            patch_embed,
+            img_size,
+            patch_size,
+            num_register_tokens,
+            embed_dim=embed_dim,
+            convnext_pretrained=convnext_pretrained,
+        )
+        concatenated_dim = 2 * embed_dim
+        self.output_projection = (
+            nn.Identity()
+            if output_dim is None or output_dim == concatenated_dim
+            else nn.Linear(concatenated_dim, output_dim)
+        )
 
         # Initialize rotary position embedding if frequency > 0
         self.rope = RotaryPositionEmbedding2D(frequency=rope_freq) if rope_freq > 0 else None
@@ -154,13 +170,21 @@ class Aggregator(nn.Module):
         block_chunks=0,
         init_values=1.0,
         embed_dim=1024,
+        convnext_pretrained=False,
     ):
         """
         Build the patch embed layer. If 'conv', we use a
         simple PatchEmbed conv layer. Otherwise, we use a vision transformer.
         """
         
-        if "conv" in patch_embed:
+        if patch_embed.startswith("convnext_"):
+            self.patch_embed = ConvNeXtPatchEmbed(
+                variant=patch_embed.removeprefix("convnext_"),
+                embed_dim=embed_dim,
+                patch_size=patch_size,
+                pretrained=convnext_pretrained,
+            )
+        elif patch_embed == "conv":
             self.patch_embed = PatchEmbed(img_size=img_size, patch_size=patch_size, in_chans=3, embed_dim=embed_dim)
         else:
             vit_models = {
@@ -266,14 +290,18 @@ class Aggregator(nn.Module):
                     current_layer = layer_idx + i
                     if current_layer in required_layers:
                         # concat frame and global intermediates, [B x S x P x 2C]
-                        concat_inter = torch.cat([frame_intermediates[i], global_intermediates[i]], dim=-1)
+                        concat_inter = self.output_projection(
+                            torch.cat([frame_intermediates[i], global_intermediates[i]], dim=-1)
+                        )
                         output_list.append(concat_inter)
                 layer_idx += self.aa_block_size
             
             else:
                 for i in range(len(frame_intermediates)):
                     # concat frame and global intermediates, [B x S x P x 2C]
-                    concat_inter = torch.cat([frame_intermediates[i], global_intermediates[i]], dim=-1)
+                    concat_inter = self.output_projection(
+                        torch.cat([frame_intermediates[i], global_intermediates[i]], dim=-1)
+                    )
                     output_list.append(concat_inter)
         
         del concat_inter
